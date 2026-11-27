@@ -1,6 +1,11 @@
 project:
   type: website
   output-dir: _site
+  render:
+    - index.qmd
+    - redcap_variables.qmd
+    - derived_variables.qmd
+    - results.qmd
 
 website:
   title: "Terlipressin — Adverse Event Analysis"

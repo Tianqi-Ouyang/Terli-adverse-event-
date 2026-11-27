@@ -822,3 +822,183 @@ tidycmprsk::crr(
   bold_labels() %>%
   modify_caption("**Model 7 - Fine-Gray, 90-day mortality (failcode = 1, death); identical to Sec. 5 Model 1**")
 ```
+
+## 9. Dose & Model Updates (11/06/2026) {#request-1106}
+
+### 9.1 Daily terlipressin dose sums by route (Tasks 1-2, descriptive) {#dose-daily-sums}
+
+Sum of each day's total terlipressin dose (mg) within each route cohort, day 0 through 13, plus the number of patients contributing a (non-missing) dose that day. Day 0 = `total_dose_terli_day0`; days 1-13 = `total_terli_day1 ... total_terli_day13`. Each route is summarized separately (route 1 = IV bolus, route 2 = continuous infusion).
+
+```{r dose-daily-sums}
+#| code-fold: true
+#| code-summary: "Show code"
+numv  <- function(x) suppressWarnings(as.numeric(as.character(x)))
+daily9 <- c("total_dose_terli_day0", paste0("total_terli_day", 1:13))
+rn9    <- numv(final_master$terli_route_day0)
+
+dsum <- do.call(rbind, lapply(seq_along(daily9), function(i) {
+  v  <- numv(final_master[[daily9[i]]])
+  d1 <- v[rn9 == 1 & !is.na(rn9)]
+  d2 <- v[rn9 == 2 & !is.na(rn9)]
+  data.frame(Day = as.character(i - 1),
+             `Route 1 sum (mg)` = round(sum(d1, na.rm = TRUE), 1), `Route 1 n` = sum(!is.na(d1)),
+             `Route 2 sum (mg)` = round(sum(d2, na.rm = TRUE), 1), `Route 2 n` = sum(!is.na(d2)),
+             check.names = FALSE)
+}))
+dsum <- rbind(dsum, data.frame(Day = "Total",
+  `Route 1 sum (mg)` = round(sum(dsum[["Route 1 sum (mg)"]]), 1), `Route 1 n` = NA,
+  `Route 2 sum (mg)` = round(sum(dsum[["Route 2 sum (mg)"]]), 1), `Route 2 n` = NA,
+  check.names = FALSE))
+knitr::kable(dsum,
+             caption = "Daily terlipressin dose sum (mg) and n per route (route 1 = IV bolus, route 2 = continuous infusion)")
+```
+
+### 9.2 Per-route dosing profile (Tasks 1-2) {#dose-profile}
+
+Each route described **separately** (no between-route test). Bolus and continuous infusion are different administration modalities, and Tasks 1-2 ask for each on its own, so this characterizes dosing within each route rather than pitting them against each other. Two per-patient metrics:
+
+- **Dosing intensity** = mean daily dose = total mg / number of days with a recorded dose (mg per treatment-day).
+- **Total exposure** = cumulative dose (day 0-13 sum, as in Section 8.2).
+
+```{r dose-profile}
+#| code-fold: true
+#| code-summary: "Show code"
+dpp <- final_master %>%
+  mutate(across(all_of(daily9), numv), route_num = numv(terli_route_day0)) %>%
+  filter(route_num %in% c(1, 2)) %>%
+  rowwise() %>%
+  mutate(cum        = sum(c_across(all_of(daily9)), na.rm = TRUE),
+         ndays      = sum(!is.na(c_across(all_of(daily9)))),
+         mean_daily = ifelse(ndays > 0, cum / ndays, NA_real_)) %>%
+  ungroup() %>%
+  mutate(route = factor(route_num, levels = c(1, 2),
+                        labels = c("Route 1: IV bolus", "Route 2: continuous infusion")))
+
+tab <- dpp %>% group_by(route) %>%
+  summarise(N = n(),
+    `Days on terli: median [IQR]` = sprintf("%.0f [%.0f, %.0f]",
+       median(ndays, na.rm = TRUE), quantile(ndays, .25, na.rm = TRUE), quantile(ndays, .75, na.rm = TRUE)),
+    `Intensity (mean daily dose, mg/day): median [IQR]` = sprintf("%.2f [%.2f, %.2f]",
+       median(mean_daily, na.rm = TRUE), quantile(mean_daily, .25, na.rm = TRUE), quantile(mean_daily, .75, na.rm = TRUE)),
+    `Exposure (cumulative, mg): median [IQR]` = sprintf("%.1f [%.1f, %.1f]",
+       median(cum, na.rm = TRUE), quantile(cum, .25, na.rm = TRUE), quantile(cum, .75, na.rm = TRUE)),
+    .groups = "drop")
+knitr::kable(tab, caption = "Per-route dosing profile (each route summarized separately; no between-route test)")
+```
+
+::: {.callout-note}
+**Reading the two metrics.** *Intensity* (mg/day) is how much drug a patient received per treatment-day; *exposure* (cumulative mg) is the total received, which scales with how long the patient stayed on terlipressin (the "days on terli" column). They answer different questions, so both are reported. No between-route p-value is computed -- per the Task 1/2 request, each route stands on its own. (Both summaries are medians/IQRs, robust to the two implausible day-0/day-2 values flagged in Section 8.1.)
+:::
+
+### 9.3 Models 4-6 with median / mode imputation (Task 3, primary) {#models-median}
+
+Missing covariates imputed by **median** (continuous: `inr_admit`) or **mode** (binary: `chest_imaging_effusion`; `sex_male` and `scr_terli_day0` have no missing). This restores the full cohort (N = 243) and the planned EPV. **Caveat:** single imputation treats imputed values as if observed, so standard errors are too small and CIs too narrow -- see Section 9.4 (MICE) for a proper-uncertainty sensitivity analysis.
+
+```{r models-median}
+#| code-fold: true
+#| code-summary: "Show code"
+med_mode_impute <- function(df, vars) {
+  for (v in vars) {
+    xf <- suppressWarnings(as.numeric(as.character(df[[v]])))
+    if (all(xf %in% c(0, 1) | is.na(xf))) {                      # binary -> mode
+      tb <- table(xf); xf[is.na(xf)] <- as.numeric(names(tb)[which.max(tb)])
+    } else {                                                      # continuous -> median
+      xf[is.na(xf)] <- median(xf, na.rm = TRUE)
+    }
+    df[[v]] <- xf
+  }
+  df
+}
+fm_med <- med_mode_impute(final_master,
+                          c("sex_male", "inr_admit", "scr_terli_day0", "chest_imaging_effusion"))
+
+mk_med <- function(data, formula, k, label) {
+  m <- glm(as.formula(formula), family = binomial, data = data)
+  tbl_regression(m, exponentiate = TRUE, pvalue_fun = ~style_pvalue(.x, digits = 3)) %>%
+    add_n() %>% bold_p(0.05) %>% bold_labels() %>%
+    modify_caption(sprintf("**%s (median/mode imputed): N = %d, events = %d, EPV = %.1f**",
+                           label, nobs(m), sum(m$y), sum(m$y) / k))
+}
+mk_med(fm_med, "any_ae ~ sex_male + inr_admit + scr_terli_day0 + chest_imaging_effusion",
+       4, "Model 4 - Any AE")
+```
+
+```{r models-median-5}
+#| code-fold: true
+#| code-summary: "Show code"
+mk_med(fm_med, "serious_ae ~ sex_male + inr_admit + scr_terli_day0 + chest_imaging_effusion",
+       4, "Model 5 - Serious AE")
+```
+
+```{r models-median-6}
+#| code-fold: true
+#| code-summary: "Show code"
+mk_med(fm_med, "terli_ae_respfail ~ sex_male + scr_terli_day0 + chest_imaging_effusion",
+       3, "Model 6 - Respiratory AE")
+```
+
+### 9.4 Models 4-6 with multiple imputation (Task 3, MICE sensitivity) {#models-mice}
+
+MICE (`m = 5`, `seed = 2026`), pooled by Rubin's rules. CIs are wider than the median-imputed models above because MICE propagates imputation uncertainty -- the honest interval. Conclusions should be read from where the two methods agree.
+
+```{r models-mice}
+#| code-fold: true
+#| code-summary: "Show code"
+mice_tbl <- function(vars, formula, label) {
+  sub <- final_master %>% dplyr::select(dplyr::all_of(vars)) %>%
+    mutate(across(dplyr::any_of(c("sex_male", "chest_imaging_effusion",
+                                  "any_ae", "serious_ae", "terli_ae_respfail")),
+                  ~ as.factor(as.character(.))))
+  imp <- mice(sub, m = 5, printFlag = FALSE, seed = 2026)
+  fit <- with(imp, glm(as.formula(formula), family = binomial))
+  po  <- summary(mice::pool(fit), conf.int = TRUE)
+  knitr::kable(
+    data.frame(Term = po$term,
+               OR = round(exp(po$estimate), 2),
+               `95% CI` = sprintf("%.2f, %.2f", exp(po[["2.5 %"]]), exp(po[["97.5 %"]])),
+               `p-value` = round(po$p.value, 3), check.names = FALSE),
+    row.names = FALSE, caption = label)
+}
+mice_tbl(c("any_ae", "sex_male", "inr_admit", "scr_terli_day0", "chest_imaging_effusion"),
+         "any_ae ~ sex_male + inr_admit + scr_terli_day0 + chest_imaging_effusion",
+         "Model 4 - Any AE (MICE, m=5, pooled)")
+```
+
+```{r models-mice-5}
+#| code-fold: true
+#| code-summary: "Show code"
+mice_tbl(c("serious_ae", "sex_male", "inr_admit", "scr_terli_day0", "chest_imaging_effusion"),
+         "serious_ae ~ sex_male + inr_admit + scr_terli_day0 + chest_imaging_effusion",
+         "Model 5 - Serious AE (MICE, m=5, pooled)")
+```
+
+```{r models-mice-6}
+#| code-fold: true
+#| code-summary: "Show code"
+mice_tbl(c("terli_ae_respfail", "sex_male", "scr_terli_day0", "chest_imaging_effusion"),
+         "terli_ae_respfail ~ sex_male + scr_terli_day0 + chest_imaging_effusion",
+         "Model 6 - Respiratory AE (MICE, m=5, pooled)")
+```
+
+### 9.5 Competing risk: transplant as outcome (Task 4) {#transplant-cr}
+
+Fine-Gray model, **transplant = outcome (failcode = 2)**, **death = competing event** -- the mirror of Model 7 (which had death as the outcome). Same covariates: `any_ae + age + race + hispanic + admit_meld_3`. 57 transplant events.
+
+```{r transplant-cr}
+#| code-fold: true
+#| code-summary: "Show code"
+tidycmprsk::crr(
+  Surv(time_to_death_90days_cmp, time_to_death_status_90days_cmp) ~
+    any_ae + age + race + hispanic + admit_meld_3,
+  failcode = 2, cencode = 0, data = final_master
+) %>%
+  tbl_regression(exp = TRUE, pvalue_fun = ~style_pvalue(.x, digits = 3)) %>%
+  add_n() %>%
+  bold_p(0.05) %>%
+  bold_labels() %>%
+  modify_caption("**Fine-Gray: transplant as outcome (failcode = 2), death as competing event; 57 transplant events**")
+```
+
+::: {.callout-note}
+**Competing-risk read-across.** For transplant, `any_ae` has sHR ~0.48 (p ~ 0.09) -- patients with an adverse event trend toward *lower* transplant incidence -- while in the death model (Model 7) `any_ae` had sHR ~1.30. Opposite directions across the two competing endpoints are internally consistent: an AE pushes a patient toward death and away from transplant. Higher MELD (`admit_meld_3`) trends toward more transplant (sHR ~1.04, p ~ 0.06), as expected from allocation priority. `race` is modeled as a factor (same as Model 7).
+:::
